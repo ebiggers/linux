@@ -16,6 +16,7 @@
 struct fsverity_pending_block {
 	const void *data;
 	u64 pos;
+	unsigned int folio_idx;
 	u8 real_hash[FS_VERITY_MAX_DIGEST_SIZE];
 };
 
@@ -154,16 +155,20 @@ static bool is_hash_block_verified(struct fsverity_info *vi, struct page *hpage,
  * only ascend the tree until an already-verified hash block is seen, and then
  * verify the path to that block.
  *
- * Return: %true if the data block is valid, else %false.
+ * Return: 0 if the data block is valid, -EAGAIN if @nowait is true and a needed
+ * Merkle tree page is not already cached and uptodate, or -EIO on verification
+ * or I/O error.
  */
-static bool verify_data_block(struct fsverity_info *vi,
-			      const struct fsverity_pending_block *dblock)
+static int verify_data_block(struct fsverity_info *vi,
+			     const struct fsverity_pending_block *dblock,
+			     bool nowait)
 {
 	struct inode *inode = vi->inode;
 	const u64 data_pos = dblock->pos;
 	const struct merkle_tree_params *params = &vi->tree_params;
 	const unsigned int hsize = params->digest_size;
 	int level;
+	int err;
 	u8 _want_hash[FS_VERITY_MAX_DIGEST_SIZE];
 	const u8 *want_hash;
 	u8 real_hash[FS_VERITY_MAX_DIGEST_SIZE];
@@ -207,10 +212,11 @@ static bool verify_data_block(struct fsverity_info *vi,
 			fsverity_err(inode,
 				     "FILE CORRUPTED!  Data past EOF is not zeroed");
 			fserror_report_data_lost(inode, data_pos,
-						 params->block_size, GFP_NOFS);
-			return false;
+						 params->block_size,
+						 nowait ? GFP_NOWAIT : GFP_NOFS);
+			return -EIO;
 		}
-		return true;
+		return 0;
 	}
 
 	/*
@@ -249,11 +255,15 @@ static bool verify_data_block(struct fsverity_info *vi,
 
 		hpage = inode->i_sb->s_vop->read_merkle_tree_page(inode,
 								  hpage_idx,
-								  false);
+								  nowait);
 		if (IS_ERR(hpage)) {
-			fsverity_err(inode,
-				     "Error %ld reading Merkle tree page %lu",
-				     PTR_ERR(hpage), hpage_idx);
+			err = PTR_ERR(hpage);
+			if (!nowait || err != -EAGAIN) {
+				fsverity_err(inode,
+					     "Error %d reading Merkle tree page %lu",
+					     err, hpage_idx);
+				err = -EIO;
+			}
 			goto error;
 		}
 		haddr = kmap_local_page(hpage) + hblock_offset_in_page;
@@ -307,7 +317,7 @@ descend:
 	/* Finally, verify the hash of the data block. */
 	if (memcmp(want_hash, dblock->real_hash, hsize) != 0)
 		goto corrupted;
-	return true;
+	return 0;
 
 corrupted:
 	fsverity_err(
@@ -316,13 +326,15 @@ corrupted:
 		data_pos, level - 1, params->hash_alg->name, hsize, want_hash,
 		params->hash_alg->name, hsize,
 		level == 0 ? dblock->real_hash : real_hash);
-	fserror_report_data_lost(inode, data_pos, params->block_size, GFP_NOFS);
+	fserror_report_data_lost(inode, data_pos, params->block_size,
+				 nowait ? GFP_NOWAIT : GFP_NOFS);
+	err = -EIO;
 error:
 	for (; level > 0; level--) {
 		kunmap_local(hblocks[level - 1].addr);
 		put_page(hblocks[level - 1].page);
 	}
-	return false;
+	return err;
 }
 
 static void
@@ -350,12 +362,16 @@ fsverity_clear_pending_blocks(struct fsverity_verification_context *ctx)
 	ctx->num_pending = 0;
 }
 
-static bool
-fsverity_verify_pending_blocks(struct fsverity_verification_context *ctx)
+static void
+fsverity_verify_pending_blocks(struct fsverity_verification_context *ctx,
+			       int *results, bool nowait)
 {
 	struct fsverity_info *vi = ctx->vi;
 	const struct merkle_tree_params *params = &vi->tree_params;
 	int i;
+
+	if (ctx->num_pending == 0)
+		return;
 
 	if (ctx->num_pending == 2) {
 		/* num_pending == 2 implies that the algorithm is SHA-256 */
@@ -372,38 +388,48 @@ fsverity_verify_pending_blocks(struct fsverity_verification_context *ctx)
 	}
 
 	for (i = 0; i < ctx->num_pending; i++) {
-		if (!verify_data_block(vi, &ctx->pending_blocks[i]))
-			return false;
+		unsigned int fidx = ctx->pending_blocks[i].folio_idx;
+
+		if (results[fidx])
+			continue;
+		results[fidx] = verify_data_block(vi, &ctx->pending_blocks[i],
+						  nowait);
 	}
 	fsverity_clear_pending_blocks(ctx);
-	return true;
 }
 
-static bool fsverity_add_data_blocks(struct fsverity_verification_context *ctx,
+static void fsverity_add_data_blocks(struct fsverity_verification_context *ctx,
 				     struct folio *data_folio, size_t len,
-				     size_t offset)
+				     size_t offset, unsigned int folio_idx,
+				     int *results, bool nowait)
 {
 	struct fsverity_info *vi = ctx->vi;
 	const struct merkle_tree_params *params = &vi->tree_params;
 	const unsigned int block_size = params->block_size;
 	u64 pos = (u64)data_folio->index << PAGE_SHIFT;
 
-	if (WARN_ON_ONCE(len <= 0 || !IS_ALIGNED(len | offset, block_size)))
-		return false;
+	if (WARN_ON_ONCE(len <= 0 || !IS_ALIGNED(len | offset, block_size))) {
+		results[folio_idx] = -EIO;
+		return;
+	}
 	if (WARN_ON_ONCE(!folio_test_locked(data_folio) ||
-			 folio_test_uptodate(data_folio)))
-		return false;
+			 folio_test_uptodate(data_folio))) {
+		results[folio_idx] = -EIO;
+		return;
+	}
 	do {
 		ctx->pending_blocks[ctx->num_pending].data =
 			kmap_local_folio(data_folio, offset);
 		ctx->pending_blocks[ctx->num_pending].pos = pos + offset;
-		if (++ctx->num_pending == ctx->max_pending &&
-		    !fsverity_verify_pending_blocks(ctx))
-			return false;
+		ctx->pending_blocks[ctx->num_pending].folio_idx = folio_idx;
+		if (++ctx->num_pending == ctx->max_pending) {
+			fsverity_verify_pending_blocks(ctx, results, nowait);
+			if (results[folio_idx])
+				return;
+		}
 		offset += block_size;
 		len -= block_size;
 	} while (len);
-	return true;
 }
 
 /**
@@ -423,14 +449,12 @@ bool fsverity_verify_blocks(struct fsverity_info *vi, struct folio *folio,
 			    size_t len, size_t offset)
 {
 	struct fsverity_verification_context ctx;
+	int result = 0;
 
 	fsverity_init_verification_context(&ctx, vi);
-
-	if (fsverity_add_data_blocks(&ctx, folio, len, offset) &&
-	    fsverity_verify_pending_blocks(&ctx))
-		return true;
-	fsverity_clear_pending_blocks(&ctx);
-	return false;
+	fsverity_add_data_blocks(&ctx, folio, len, offset, 0, &result, false);
+	fsverity_verify_pending_blocks(&ctx, &result, false);
+	return result == 0;
 }
 EXPORT_SYMBOL_GPL(fsverity_verify_blocks);
 
@@ -454,22 +478,19 @@ void fsverity_verify_bio(struct fsverity_info *vi, struct bio *bio)
 {
 	struct fsverity_verification_context ctx;
 	struct folio_iter fi;
+	int result = 0;
 
 	fsverity_init_verification_context(&ctx, vi);
 
 	bio_for_each_folio_all(fi, bio) {
-		if (!fsverity_add_data_blocks(&ctx, fi.folio, fi.length,
-					      fi.offset))
-			goto ioerr;
+		fsverity_add_data_blocks(&ctx, fi.folio, fi.length, fi.offset,
+					 0, &result, false);
+		if (result)
+			break;
 	}
-
-	if (!fsverity_verify_pending_blocks(&ctx))
-		goto ioerr;
-	return;
-
-ioerr:
-	fsverity_clear_pending_blocks(&ctx);
-	bio->bi_status = BLK_STS_IOERR;
+	fsverity_verify_pending_blocks(&ctx, &result, false);
+	if (result)
+		bio->bi_status = BLK_STS_IOERR;
 }
 EXPORT_SYMBOL_GPL(fsverity_verify_bio);
 #endif /* CONFIG_BLOCK */
