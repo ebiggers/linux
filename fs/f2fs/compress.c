@@ -1189,7 +1189,6 @@ int f2fs_prepare_compress_overwrite(struct inode *inode,
 		.cluster_idx = index >> F2FS_I(inode)->i_log_cluster_size,
 		.rpages = NULL,
 		.nr_rpages = 0,
-		.vi = NULL, /* can't write to fsverity files */
 	};
 
 	return prepare_compress_overwrite(&cc, pagep, index, fsdata);
@@ -1715,7 +1714,6 @@ struct decompress_io_ctx *f2fs_alloc_dic(struct compress_ctx *cc)
 	dic->nr_cpages = cc->nr_cpages;
 	refcount_set(&dic->refcnt, 1);
 	dic->failed = false;
-	dic->vi = cc->vi;
 
 	for (i = 0; i < dic->cluster_size; i++)
 		dic->rpages[i] = cc->rpages[i];
@@ -1800,28 +1798,6 @@ static void f2fs_put_dic(struct decompress_io_ctx *dic, bool in_task)
 	}
 }
 
-static void f2fs_verify_cluster(struct work_struct *work)
-{
-	struct decompress_io_ctx *dic =
-		container_of(work, struct decompress_io_ctx, verity_work);
-	int i;
-
-	/* Verify, update, and unlock the decompressed pages. */
-	for (i = 0; i < dic->cluster_size; i++) {
-		struct page *rpage = dic->rpages[i];
-		struct folio *rfolio;
-
-		if (!rpage)
-			continue;
-		rfolio = page_folio(rpage);
-		if (fsverity_verify_folio(dic->vi, rfolio))
-			folio_mark_uptodate(rfolio);
-		folio_unlock(rfolio);
-	}
-
-	f2fs_put_dic(dic, true);
-}
-
 /*
  * This is called when a compressed cluster has been decompressed
  * (or failed to be read and/or decompressed).
@@ -1831,18 +1807,6 @@ void f2fs_decompress_end_io(struct decompress_io_ctx *dic, bool failed,
 {
 	int i;
 
-	if (IS_ENABLED(CONFIG_FS_VERITY) && !failed && dic->vi) {
-		/*
-		 * Note that to avoid deadlocks, the verity work can't be done
-		 * on the decompression workqueue.  This is because verifying
-		 * the data pages can involve reading metadata pages from the
-		 * file, and these metadata pages may be compressed.
-		 */
-		INIT_WORK(&dic->verity_work, f2fs_verify_cluster);
-		fsverity_enqueue_verify_work(&dic->verity_work);
-		return;
-	}
-
 	/* Update and unlock the cluster's pagecache pages. */
 	for (i = 0; i < dic->cluster_size; i++) {
 		struct page *rpage = dic->rpages[i];
@@ -1850,11 +1814,7 @@ void f2fs_decompress_end_io(struct decompress_io_ctx *dic, bool failed,
 		if (!rpage)
 			continue;
 
-		if (failed)
-			ClearPageUptodate(rpage);
-		else
-			SetPageUptodate(rpage);
-		unlock_page(rpage);
+		fsverity_folio_end_read(page_folio(rpage), !failed);
 	}
 
 	/*

@@ -77,17 +77,11 @@ enum bio_post_read_step {
 #else
 	STEP_DECOMPRESS	= 0,	/* compile out the decompression-related code */
 #endif
-#ifdef CONFIG_FS_VERITY
-	STEP_VERITY	= BIT(2),
-#else
-	STEP_VERITY	= 0,	/* compile out the verity-related code */
-#endif
 };
 
 struct bio_post_read_ctx {
 	struct bio *bio;
 	struct f2fs_sb_info *sbi;
-	struct fsverity_info *vi;
 	struct work_struct work;
 	unsigned int enabled_steps;
 	/*
@@ -102,16 +96,18 @@ struct bio_post_read_ctx {
 /*
  * Update and unlock a bio's pages, and free the bio.
  *
- * This marks pages up-to-date only if there was no error in the bio (I/O error,
- * decryption error, or verity error), as indicated by bio->bi_status.
+ * This marks pages up-to-date only if there was no error in the bio (I/O error
+ * or decryption error), as indicated by bio->bi_status.  If the data needs
+ * fs-verity verification, the pages are instead left pending verification,
+ * which is done later by the pagecache when the pages are accessed.
  *
  * "Compressed pages" (pagecache pages backed by a compressed cluster on-disk)
  * aren't marked up-to-date here, as decompression is done on a per-compression-
  * cluster basis rather than a per-bio basis.  Instead, we only must do two
  * things for each compressed page here: call f2fs_end_read_compressed_page()
  * with failed=true if an error occurred before it would have normally gotten
- * called (i.e., I/O error or decryption error, but *not* verity error), and
- * release the bio's reference to the decompress_io_ctx of the page's cluster.
+ * called (i.e., I/O error or decryption error), and release the bio's reference
+ * to the decompress_io_ctx of the page's cluster.
  */
 static void f2fs_finish_read_bio(struct bio *bio, bool in_task)
 {
@@ -146,74 +142,13 @@ static void f2fs_finish_read_bio(struct bio *bio, bool in_task)
 			dec_cache_count(F2FS_F_SB(folio), F2FS_RD_DATA);
 
 		if (finished)
-			folio_end_read(folio, bio->bi_status == BLK_STS_OK);
+			fsverity_folio_end_read(folio,
+						bio->bi_status == BLK_STS_OK);
 	}
 
 	if (ctx)
 		mempool_free(ctx, bio_post_read_ctx_pool);
 	bio_put(bio);
-}
-
-static void f2fs_verify_bio(struct work_struct *work)
-{
-	struct bio_post_read_ctx *ctx =
-		container_of(work, struct bio_post_read_ctx, work);
-	struct bio *bio = ctx->bio;
-	bool may_have_compressed_pages = (ctx->enabled_steps & STEP_DECOMPRESS);
-	struct fsverity_info *vi = ctx->vi;
-
-	/*
-	 * fsverity_verify_bio() may call readahead() again, and while verity
-	 * will be disabled for this, decryption and/or decompression may still
-	 * be needed, resulting in another bio_post_read_ctx being allocated.
-	 * So to prevent deadlocks we need to release the current ctx to the
-	 * mempool first.  This assumes that verity is the last post-read step.
-	 */
-	mempool_free(ctx, bio_post_read_ctx_pool);
-	bio->bi_private = NULL;
-
-	/*
-	 * Verify the bio's pages with fs-verity.  Exclude compressed pages,
-	 * as those were handled separately by f2fs_end_read_compressed_page().
-	 */
-	if (may_have_compressed_pages) {
-		struct folio_iter fi;
-
-		bio_for_each_folio_all(fi, bio) {
-			struct folio *folio = fi.folio;
-
-			if (!f2fs_is_compressed_page(folio) &&
-			    !fsverity_verify_folio(vi, folio)) {
-				bio->bi_status = BLK_STS_IOERR;
-				break;
-			}
-		}
-	} else {
-		fsverity_verify_bio(vi, bio);
-	}
-
-	f2fs_finish_read_bio(bio, true);
-}
-
-/*
- * If the bio's data needs to be verified with fs-verity, then enqueue the
- * verity work for the bio.  Otherwise finish the bio now.
- *
- * Note that to avoid deadlocks, the verity work can't be done on the
- * decryption/decompression workqueue.  This is because verifying the data pages
- * can involve reading verity metadata pages from the file, and these verity
- * metadata pages may be encrypted and/or compressed.
- */
-static void f2fs_verify_and_finish_bio(struct bio *bio, bool in_task)
-{
-	struct bio_post_read_ctx *ctx = bio->bi_private;
-
-	if (ctx && (ctx->enabled_steps & STEP_VERITY)) {
-		INIT_WORK(&ctx->work, f2fs_verify_bio);
-		fsverity_enqueue_verify_work(&ctx->work);
-	} else {
-		f2fs_finish_read_bio(bio, in_task);
-	}
 }
 
 /*
@@ -229,7 +164,6 @@ static void f2fs_handle_step_decompress(struct bio_post_read_ctx *ctx,
 		bool in_task)
 {
 	struct folio_iter fi;
-	bool all_compressed = true;
 	block_t blkaddr = ctx->fs_blkaddr;
 
 	bio_for_each_folio_all(fi, ctx->bio) {
@@ -238,21 +172,11 @@ static void f2fs_handle_step_decompress(struct bio_post_read_ctx *ctx,
 		if (f2fs_is_compressed_page(folio))
 			f2fs_end_read_compressed_page(folio, false, blkaddr,
 						      in_task);
-		else
-			all_compressed = false;
 
 		blkaddr++;
 	}
 
 	ctx->decompression_attempted = true;
-
-	/*
-	 * Optimization: if all the bio's pages are compressed, then scheduling
-	 * the per-bio verity work is unnecessary, as verity will be fully
-	 * handled at the compression cluster level.
-	 */
-	if (all_compressed)
-		ctx->enabled_steps &= ~STEP_VERITY;
 }
 
 static void f2fs_post_read_work(struct work_struct *work)
@@ -264,7 +188,7 @@ static void f2fs_post_read_work(struct work_struct *work)
 	if (ctx->enabled_steps & STEP_DECOMPRESS)
 		f2fs_handle_step_decompress(ctx, true);
 
-	f2fs_verify_and_finish_bio(bio, true);
+	f2fs_finish_read_bio(bio, true);
 }
 
 static void f2fs_read_end_io(struct bio *bio)
@@ -295,7 +219,7 @@ static void f2fs_read_end_io(struct bio *bio)
 		}
 	}
 
-	f2fs_verify_and_finish_bio(bio, intask);
+	f2fs_finish_read_bio(bio, intask);
 }
 
 static void f2fs_cache_write_end_bio(struct bio *bio)
@@ -1361,15 +1285,13 @@ out:
 	f2fs_up_write_trace(&io->io_rwsem, &lc);
 }
 
-static struct bio *f2fs_grab_read_bio(struct inode *inode,
-				      struct fsverity_info *vi, block_t blkaddr,
+static struct bio *f2fs_grab_read_bio(struct inode *inode, block_t blkaddr,
 				      unsigned nr_pages, blk_opf_t op_flag,
 				      pgoff_t first_idx, bool for_write)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
 	struct bio *bio;
 	struct bio_post_read_ctx *ctx = NULL;
-	unsigned int post_read_steps = 0;
 	sector_t sector;
 	struct block_device *bdev = f2fs_target_device(sbi, blkaddr, &sector);
 
@@ -1380,23 +1302,21 @@ static struct bio *f2fs_grab_read_bio(struct inode *inode,
 	f2fs_set_bio_crypt_ctx(bio, inode, first_idx, NULL, GFP_NOFS);
 	bio->bi_end_io = f2fs_read_end_io;
 
-	if (vi)
-		post_read_steps |= STEP_VERITY;
-
 	/*
-	 * STEP_DECOMPRESS is handled specially, since a compressed file might
-	 * contain both compressed and uncompressed clusters.  We'll allocate a
-	 * bio_post_read_ctx if the file is compressed, but the caller is
-	 * responsible for enabling STEP_DECOMPRESS if it's actually needed.
+	 * A compressed file might contain both compressed and uncompressed
+	 * clusters.  We'll allocate a bio_post_read_ctx if the file is
+	 * compressed, but the caller is responsible for enabling
+	 * STEP_DECOMPRESS if it's actually needed.
+	 *
+	 * fs-verity doesn't need a bio_post_read_ctx, since whether a folio
+	 * needs verification is determined from the folio at read completion.
 	 */
-
-	if (post_read_steps || f2fs_compressed_file(inode)) {
+	if (f2fs_compressed_file(inode)) {
 		/* Due to the mempool, this never fails. */
 		ctx = mempool_alloc(bio_post_read_ctx_pool, GFP_NOFS);
 		ctx->bio = bio;
 		ctx->sbi = sbi;
-		ctx->vi = vi;
-		ctx->enabled_steps = post_read_steps;
+		ctx->enabled_steps = 0;
 		ctx->fs_blkaddr = blkaddr;
 		ctx->decompression_attempted = false;
 		bio->bi_private = ctx;
@@ -1407,14 +1327,14 @@ static struct bio *f2fs_grab_read_bio(struct inode *inode,
 }
 
 /* This can handle encryption stuffs */
-static void f2fs_submit_page_read(struct inode *inode, struct fsverity_info *vi,
-				  struct folio *folio, block_t blkaddr,
-				  blk_opf_t op_flags, bool for_write)
+static void f2fs_submit_page_read(struct inode *inode, struct folio *folio,
+				  block_t blkaddr, blk_opf_t op_flags,
+				  bool for_write)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
 	struct bio *bio;
 
-	bio = f2fs_grab_read_bio(inode, vi, blkaddr, 1, op_flags, folio->index,
+	bio = f2fs_grab_read_bio(inode, blkaddr, 1, op_flags, folio->index,
 				 for_write);
 
 	/* wait for GCed page writeback via generic cache */
@@ -1581,7 +1501,11 @@ retry:
 		goto put_err;
 	}
 got_it:
-	if (folio_test_uptodate(folio)) {
+	/*
+	 * Don't re-read a folio that is pending fs-verity verification.  Its
+	 * data has already been read, and it will be verified when accessed.
+	 */
+	if (folio_test_uptodate(folio) || fsverity_folio_pending(inode, folio)) {
 		folio_unlock(folio);
 		return folio;
 	}
@@ -1595,14 +1519,12 @@ got_it:
 	 */
 	if (dn.data_blkaddr == NEW_ADDR) {
 		folio_zero_segment(folio, 0, folio_size(folio));
-		if (!folio_test_uptodate(folio))
-			folio_mark_uptodate(folio);
-		folio_unlock(folio);
+		fsverity_folio_end_read(folio, true);
 		return folio;
 	}
 
-	f2fs_submit_page_read(inode, f2fs_need_verity(inode, folio->index),
-			      folio, dn.data_blkaddr, op_flags, for_write);
+	f2fs_submit_page_read(inode, folio, dn.data_blkaddr, op_flags,
+			      for_write);
 	return folio;
 
 put_err:
@@ -1656,7 +1578,9 @@ struct folio *f2fs_get_lock_data_folio(struct inode *inode, pgoff_t index,
 
 	/* wait for read completion */
 	folio_lock(folio);
-	if (unlikely(folio->mapping != mapping || !folio_test_uptodate(folio))) {
+	if (unlikely(folio->mapping != mapping ||
+		     (!folio_test_uptodate(folio) &&
+		      fsverity_verify_pending_folio(folio, false)))) {
 		f2fs_folio_put(folio, true);
 		return ERR_PTR(-EIO);
 	}
@@ -2444,7 +2368,7 @@ static inline blk_opf_t f2fs_ra_op_flags(struct readahead_control *rac)
 	return rac ? REQ_RAHEAD : 0;
 }
 
-static int f2fs_read_single_page(struct inode *inode, struct fsverity_info *vi,
+static int f2fs_read_single_page(struct inode *inode,
 				 struct folio *folio, unsigned int nr_pages,
 				 struct f2fs_map_blocks *map,
 				 struct bio **bio_ret,
@@ -2504,13 +2428,7 @@ got_it:
 	} else {
 zero_out:
 		folio_zero_segment(folio, 0, folio_size(folio));
-		if (vi && !fsverity_verify_folio(vi, folio)) {
-			ret = -EIO;
-			goto out;
-		}
-		if (!folio_test_uptodate(folio))
-			folio_mark_uptodate(folio);
-		folio_unlock(folio);
+		fsverity_folio_end_read(folio, true);
 		goto out;
 	}
 
@@ -2526,7 +2444,7 @@ submit_and_realloc:
 		bio = NULL;
 	}
 	if (bio == NULL)
-		bio = f2fs_grab_read_bio(inode, vi, block_nr, nr_pages,
+		bio = f2fs_grab_read_bio(inode, block_nr, nr_pages,
 					 f2fs_ra_op_flags(rac), index, false);
 
 	/*
@@ -2678,7 +2596,7 @@ submit_and_realloc:
 		}
 
 		if (!bio)
-			bio = f2fs_grab_read_bio(inode, cc->vi, blkaddr,
+			bio = f2fs_grab_read_bio(inode, blkaddr,
 						 nr_pages - i,
 						 f2fs_ra_op_flags(rac),
 						 folio->index, for_write);
@@ -2750,7 +2668,6 @@ static void ffs_detach_free(struct folio *folio)
 }
 
 static int f2fs_read_data_large_folio(struct inode *inode,
-		struct fsverity_info *vi,
 		struct readahead_control *rac, struct folio *folio)
 {
 	struct bio *bio = NULL;
@@ -2822,12 +2739,7 @@ got_it:
 				goto err_out;
 			}
 		} else {
-			size_t page_offset = offset << PAGE_SHIFT;
-			folio_zero_range(folio, page_offset, PAGE_SIZE);
-			if (vi && !fsverity_verify_blocks(vi, folio, PAGE_SIZE, page_offset)) {
-				ret = -EIO;
-				goto err_out;
-			}
+			folio_zero_range(folio, offset << PAGE_SHIFT, PAGE_SIZE);
 			continue;
 		}
 
@@ -2855,8 +2767,7 @@ submit_and_realloc:
 			bio = NULL;
 		}
 		if (bio == NULL)
-			bio = f2fs_grab_read_bio(inode, vi,
-					block_nr, max_nr_pages,
+			bio = f2fs_grab_read_bio(inode, block_nr, max_nr_pages,
 					f2fs_ra_op_flags(rac),
 					index, false);
 
@@ -2879,7 +2790,7 @@ submit_and_realloc:
 	trace_f2fs_read_folio(folio, DATA);
 err_out:
 	if (!folio_in_bio)
-		folio_end_read(folio, !ret);
+		fsverity_folio_end_read(folio, !ret);
 	if (ret)
 		goto out;
 	if (rac) {
@@ -2892,6 +2803,7 @@ out:
 		/* Wait bios and clear uptodate. */
 		folio_lock(folio);
 		folio_clear_uptodate(folio);
+		folio_clear_need_verify(folio);
 		folio_unlock(folio);
 	}
 	return ret;
@@ -2901,7 +2813,7 @@ out:
  * This function was originally taken from fs/mpage.c, and customized for f2fs.
  * Major change was from block_size == page_size in f2fs by default.
  */
-static int f2fs_mpage_readpages(struct inode *inode, struct fsverity_info *vi,
+static int f2fs_mpage_readpages(struct inode *inode,
 		struct readahead_control *rac, struct folio *folio)
 {
 	struct bio *bio = NULL;
@@ -2928,7 +2840,7 @@ static int f2fs_mpage_readpages(struct inode *inode, struct fsverity_info *vi,
 	int ret = 0;
 
 	if (mapping_large_folio_support(mapping))
-		return f2fs_read_data_large_folio(inode, vi, rac, folio);
+		return f2fs_read_data_large_folio(inode, rac, folio);
 
 #ifdef CONFIG_F2FS_FS_COMPRESSION
 	if (f2fs_compressed_file(inode)) {
@@ -2963,7 +2875,6 @@ static int f2fs_mpage_readpages(struct inode *inode, struct fsverity_info *vi,
 
 		/* there are remained compressed pages, submit them */
 		if (!f2fs_cluster_can_merge_page(&cc, index)) {
-			cc.vi = vi;
 			ret = f2fs_read_multi_pages(&cc, &bio,
 						max_nr_pages,
 						&last_block_in_bio,
@@ -2997,7 +2908,7 @@ static int f2fs_mpage_readpages(struct inode *inode, struct fsverity_info *vi,
 read_single_page:
 #endif
 
-		ret = f2fs_read_single_page(inode, vi, folio, max_nr_pages,
+		ret = f2fs_read_single_page(inode, folio, max_nr_pages,
 					    &map, &bio, &last_block_in_bio,
 					    rac);
 		if (ret) {
@@ -3015,7 +2926,6 @@ next_page:
 		if (f2fs_compressed_file(inode)) {
 			/* last page */
 			if (nr_pages == 1 && !f2fs_cluster_is_empty(&cc)) {
-				cc.vi = vi;
 				ret = f2fs_read_multi_pages(&cc, &bio,
 							max_nr_pages,
 							&last_block_in_bio,
@@ -3052,7 +2962,7 @@ static int f2fs_read_data_folio(struct file *file, struct folio *folio)
 	vi = f2fs_need_verity(inode, folio->index);
 	if (vi)
 		fsverity_readahead(vi, folio->index, folio_nr_pages(folio));
-	return f2fs_mpage_readpages(inode, vi, NULL, folio);
+	return f2fs_mpage_readpages(inode, NULL, folio);
 }
 
 static void f2fs_readahead(struct readahead_control *rac)
@@ -3073,7 +2983,7 @@ static void f2fs_readahead(struct readahead_control *rac)
 	if (vi)
 		fsverity_readahead(vi, readahead_index(rac),
 				   readahead_count(rac));
-	f2fs_mpage_readpages(inode, vi, rac, NULL);
+	f2fs_mpage_readpages(inode, rac, NULL);
 }
 
 static inline bool check_inplace_update_policy(struct inode *inode,
@@ -4227,9 +4137,7 @@ repeat:
 		 * folio's owner; otherwise an unencrypted @inode whose COW inode
 		 * is encrypted hits a NULL ->i_crypt_info on decryption.
 		 */
-		f2fs_submit_page_read(inode,
-				      NULL, /* can't write to fsverity files */
-				      folio, blkaddr, 0, true);
+		f2fs_submit_page_read(inode, folio, blkaddr, 0, true);
 
 		folio_lock(folio);
 		if (unlikely(folio->mapping != mapping)) {

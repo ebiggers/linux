@@ -1677,7 +1677,6 @@ struct compress_ctx {
 	size_t clen;			/* valid data length in cbuf */
 	void *private;			/* payload buffer for specified compression algorithm */
 	void *private2;			/* extra payload buffer */
-	struct fsverity_info *vi;	/* verity info if needed */
 };
 
 /* compress context for write IO path */
@@ -1724,7 +1723,7 @@ struct decompress_io_ctx {
 	 *
 	 * One reference is held for I/O completion.  This reference is dropped
 	 * after the pagecache pages are updated and unlocked -- either after
-	 * decompression (and verity if enabled), or after an error.
+	 * decompression or after an error.
 	 *
 	 * In addition, each compressed page holds a reference while it is in a
 	 * bio.  These references are necessary prevent compressed pages from
@@ -1733,11 +1732,9 @@ struct decompress_io_ctx {
 	refcount_t refcnt;
 
 	bool failed;			/* IO error occurred before decompression? */
-	struct fsverity_info *vi;	/* fs-verity context if needed */
 	unsigned char compress_algorithm;	/* backup algorithm type */
 	void *private;			/* payload buffer for specified decompression algorithm */
 	void *private2;			/* extra payload buffer */
-	struct work_struct verity_work;	/* work to verify the decompressed pages */
 	struct work_struct free_work;	/* work for late free this structure itself */
 };
 
