@@ -3666,8 +3666,13 @@ static bool ext4_release_folio(struct folio *folio, gfp_t wait)
 
 	trace_ext4_release_folio(inode, folio);
 
-	/* Page has dirty journalled data -> cannot release */
-	if (folio_test_checked(folio))
+	/*
+	 * Page has dirty journalled data -> cannot release.  On verity files,
+	 * PG_checked on a !uptodate folio is PG_need_verify instead.
+	 */
+	if (folio_test_checked(folio) &&
+	    !(IS_ENABLED(CONFIG_FS_VERITY) && IS_VERITY(inode) &&
+	      !folio_test_uptodate(folio)))
 		return false;
 	if (journal)
 		return jbd2_journal_try_to_free_buffers(journal, folio);
