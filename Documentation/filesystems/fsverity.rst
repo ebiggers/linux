@@ -711,36 +711,30 @@ Block device based filesystems
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Block device based filesystems (e.g. ext4 and f2fs) in Linux also use
-the pagecache, so the above subsection applies too.  However, they
-also usually read many data blocks from a file at once, grouped into a
-structure called a "bio".  To make it easier for these types of
-filesystems to support fs-verity, fs/verity/ also provides a function
-fsverity_verify_bio() which verifies all data blocks in a bio.
+the pagecache, so the above subsection applies too.  However, block
+I/O completes in a context where Merkle tree pages can't be read.
 
-ext4 and f2fs also support encryption.  If a verity file is also
-encrypted, the data must be decrypted before being verified.  To
-support this, these filesystems allocate a "post-read context" for
-each bio and store it in ``->bi_private``::
+Therefore, instead of calling folio_end_read() when a read of a verity
+file's data folio completes, these filesystems call
+fsverity_folio_end_read().  On success, this marks the folio
+``PG_need_verify`` instead of Uptodate, and unlocks it.  If the file
+is also encrypted or compressed, the data must already have been
+decrypted and decompressed at this point.  When the folio is later
+accessed (via read(), a memory map, read_cache_folio(), etc.), the
+pagecache verifies it in the accessing task's context, and marks it
+Uptodate if it is valid.  Contiguous folios are verified together when
+possible, so that interleaved hashing can be used.
 
-    struct bio_post_read_ctx {
-           struct bio *bio;
-           struct work_struct work;
-           unsigned int cur_step;
-           unsigned int enabled_steps;
-    };
-
-``enabled_steps`` is a bitmask that specifies whether decryption,
-verity, or both is enabled.  After the bio completes, for each needed
-postprocessing step the filesystem enqueues the bio_post_read_ctx on a
-workqueue, and then the workqueue work does the decryption or
-verification.  Finally, folios where no decryption or verity error
-occurred are marked Uptodate, and the folios are unlocked.
+This avoids per-bio allocations and a workqueue round trip on every
+read, accounts the verification CPU time to the reading task, and
+avoids hashing readahead folios that are never accessed.
 
 On many filesystems, files can contain holes.  Normally,
 ``->readahead()`` simply zeroes hole blocks and considers the
 corresponding data to be up-to-date; no bios are issued.  To prevent
-this case from bypassing fs-verity, filesystems use
-fsverity_verify_blocks() to verify hole blocks.
+this case from bypassing fs-verity, filesystems must still end the read
+with fsverity_folio_end_read() (or call fsverity_verify_blocks()
+directly) after zeroing hole blocks.
 
 Filesystems also disable direct I/O on verity files, since otherwise
 direct I/O would bypass fs-verity.
@@ -903,9 +897,12 @@ weren't already directly answered in other parts of this document.
     - To prevent bypassing verification, folios must not be marked
       Uptodate until they've been verified.  Currently, each
       filesystem is responsible for marking folios Uptodate via
-      ``->readahead()``.  Therefore, currently it's not possible for
-      the VFS to do the verification on its own.  Changing this would
-      require significant changes to the VFS and all filesystems.
+      ``->readahead()``, so each filesystem must cooperate by either
+      verifying the data itself or leaving the folios pending
+      verification by the pagecache.  Therefore, currently it's not
+      possible for the VFS to do the verification on its own.
+      Changing this would require significant changes to the VFS and
+      all filesystems.
 
     - It would require defining a filesystem-independent way to store
       the verity metadata.  Extended attributes don't work for this

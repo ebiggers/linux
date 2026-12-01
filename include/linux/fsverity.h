@@ -208,8 +208,6 @@ void fsverity_readahead(struct fsverity_info *vi, pgoff_t index,
 			unsigned long nr_pages);
 bool fsverity_verify_blocks(struct fsverity_info *vi, struct folio *folio,
 			    size_t len, size_t offset);
-void fsverity_verify_bio(struct fsverity_info *vi, struct bio *bio);
-void fsverity_enqueue_verify_work(struct work_struct *work);
 void fsverity_end_read_unverified(struct folio *folio);
 int fsverity_verify_pending_folio(struct folio *folio, bool nowait);
 unsigned int fsverity_verify_pending_folios(struct address_space *mapping,
@@ -287,17 +285,6 @@ static inline bool fsverity_verify_blocks(struct fsverity_info *vi,
 {
 	WARN_ON_ONCE(1);
 	return false;
-}
-
-static inline void fsverity_verify_bio(struct fsverity_info *vi,
-				       struct bio *bio)
-{
-	WARN_ON_ONCE(1);
-}
-
-static inline void fsverity_enqueue_verify_work(struct work_struct *work)
-{
-	WARN_ON_ONCE(1);
 }
 
 static inline void fsverity_end_read_unverified(struct folio *folio)
@@ -388,12 +375,6 @@ static inline bool fsverity_folio_pending(const struct inode *inode,
 	return unlikely(folio_test_need_verify(folio)) &&
 	       fsverity_active(inode) &&
 	       folio_pos(folio) < i_size_read(inode);
-}
-
-static inline bool fsverity_verify_folio(struct fsverity_info *vi,
-					 struct folio *folio)
-{
-	return fsverity_verify_blocks(vi, folio, folio_size(folio), 0);
 }
 
 /**

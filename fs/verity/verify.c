@@ -7,7 +7,6 @@
 
 #include "fsverity_private.h"
 
-#include <linux/bio.h>
 #include <linux/export.h>
 #include <linux/folio_batch.h>
 #include <linux/fserror.h>
@@ -37,8 +36,6 @@ struct fsverity_verification_context {
 	struct fsverity_pending_block
 		pending_blocks[FS_VERITY_MAX_PENDING_BLOCKS];
 };
-
-static struct workqueue_struct *fsverity_read_workqueue;
 
 /**
  * fsverity_readahead() - kick off readahead on fsverity hashes
@@ -460,72 +457,6 @@ bool fsverity_verify_blocks(struct fsverity_info *vi, struct folio *folio,
 	return result == 0;
 }
 EXPORT_SYMBOL_GPL(fsverity_verify_blocks);
-
-#ifdef CONFIG_BLOCK
-/**
- * fsverity_verify_bio() - verify a 'read' bio that has just completed
- * @vi: fsverity_info for the inode to be read
- * @bio: the bio to verify
- *
- * Verify the bio's data against the file's Merkle tree.  All bio data segments
- * must be aligned to the file's Merkle tree block size.  If any data fails
- * verification, then bio->bi_status is set to an error status.
- *
- * This is a helper function for use by the ->readahead() method of filesystems
- * that issue bios to read data directly into the page cache.  Filesystems that
- * populate the page cache without issuing bios (e.g. non block-based
- * filesystems) must instead call fsverity_verify_blocks() directly.  All
- * filesystems must also call fsverity_verify_blocks() on holes.
- */
-void fsverity_verify_bio(struct fsverity_info *vi, struct bio *bio)
-{
-	struct fsverity_verification_context ctx;
-	struct folio_iter fi;
-	int result = 0;
-
-	fsverity_init_verification_context(&ctx, vi);
-
-	bio_for_each_folio_all(fi, bio) {
-		fsverity_add_data_blocks(&ctx, fi.folio, fi.length, fi.offset,
-					 0, &result, false);
-		if (result)
-			break;
-	}
-	fsverity_verify_pending_blocks(&ctx, &result, false);
-	if (result)
-		bio->bi_status = BLK_STS_IOERR;
-}
-EXPORT_SYMBOL_GPL(fsverity_verify_bio);
-#endif /* CONFIG_BLOCK */
-
-/**
- * fsverity_enqueue_verify_work() - enqueue work on the fs-verity workqueue
- * @work: the work to enqueue
- *
- * Enqueue verification work for asynchronous processing.
- */
-void fsverity_enqueue_verify_work(struct work_struct *work)
-{
-	queue_work(fsverity_read_workqueue, work);
-}
-EXPORT_SYMBOL_GPL(fsverity_enqueue_verify_work);
-
-void __init fsverity_init_workqueue(void)
-{
-	/*
-	 * Use a high-priority workqueue to prioritize verification work, which
-	 * blocks reads from completing, over regular application tasks.
-	 *
-	 * For performance reasons, don't use an unbound workqueue.  Using an
-	 * unbound workqueue for crypto operations causes excessive scheduler
-	 * latency on ARM64.
-	 */
-	fsverity_read_workqueue = alloc_workqueue("fsverity_read_queue",
-						  WQ_HIGHPRI | WQ_PERCPU,
-						  num_online_cpus());
-	if (!fsverity_read_workqueue)
-		panic("failed to allocate fsverity_read_queue");
-}
 
 /*
  * Verify data in a batch of locked, non-uptodate folios.  Each entry of
