@@ -12,18 +12,31 @@
  * generic_read_merkle_tree_page - generic ->read_merkle_tree_page helper
  * @inode:	inode containing the Merkle tree
  * @index:	0-based index of the Merkle tree page in the inode
+ * @nowait:	if true, return ERR_PTR(-EAGAIN) if not cached and uptodate
  *
  * The caller needs to adjust @index from the Merkle-tree relative index passed
  * to ->read_merkle_tree_page to the actual index where the Merkle tree is
  * stored in the page cache for @inode.
  */
-struct page *generic_read_merkle_tree_page(struct inode *inode, pgoff_t index)
+struct page *generic_read_merkle_tree_page(struct inode *inode, pgoff_t index,
+					   bool nowait)
 {
 	struct folio *folio;
 
-	folio = read_mapping_folio(inode->i_mapping, index, NULL);
-	if (IS_ERR(folio))
-		return ERR_CAST(folio);
+	if (nowait) {
+		folio = __filemap_get_folio(inode->i_mapping, index,
+					    FGP_ACCESSED, 0);
+		if (IS_ERR(folio))
+			return ERR_PTR(-EAGAIN);
+		if (!folio_test_uptodate(folio)) {
+			folio_put(folio);
+			return ERR_PTR(-EAGAIN);
+		}
+	} else {
+		folio = read_mapping_folio(inode->i_mapping, index, NULL);
+		if (IS_ERR(folio))
+			return ERR_CAST(folio);
+	}
 	return folio_file_page(folio, index);
 }
 EXPORT_SYMBOL_GPL(generic_read_merkle_tree_page);

@@ -232,10 +232,10 @@ static int f2fs_get_verity_descriptor(struct inode *inode, void *buf,
 }
 
 static struct page *f2fs_read_merkle_tree_page(struct inode *inode,
-					       pgoff_t index)
+					       pgoff_t index, bool nowait)
 {
 	index += f2fs_verity_metadata_pos(inode) >> PAGE_SHIFT;
-	return generic_read_merkle_tree_page(inode, index);
+	return generic_read_merkle_tree_page(inode, index, nowait);
 }
 
 static void f2fs_readahead_merkle_tree(struct inode *inode, pgoff_t index,

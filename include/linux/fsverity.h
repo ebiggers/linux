@@ -92,6 +92,8 @@ struct fsverity_operations {
 	 *
 	 * @inode: the inode
 	 * @index: 0-based index of the page within the Merkle tree
+	 * @nowait: if true, do not sleep or perform I/O; return ERR_PTR(-EAGAIN)
+	 *	    if the page is not already cached and uptodate
 	 *
 	 * This can be called at any time on an open verity file.  It may be
 	 * called by multiple processes concurrently, even with the same page.
@@ -101,7 +103,7 @@ struct fsverity_operations {
 	 * Return: the page on success, ERR_PTR() on failure
 	 */
 	struct page *(*read_merkle_tree_page)(struct inode *inode,
-					      pgoff_t index);
+					      pgoff_t index, bool nowait);
 
 	/**
 	 * Perform readahead of a Merkle tree for the given inode.
@@ -327,7 +329,8 @@ int fsverity_ensure_verity_info(struct inode *inode);
 
 void fsverity_cleanup_inode(struct inode *inode);
 
-struct page *generic_read_merkle_tree_page(struct inode *inode, pgoff_t index);
+struct page *generic_read_merkle_tree_page(struct inode *inode, pgoff_t index,
+					   bool nowait);
 void generic_readahead_merkle_tree(struct inode *inode, pgoff_t index,
 				   unsigned long nr_pages);
 int fsverity_pagecache_read(struct inode *inode, void *buf, size_t count,

@@ -703,6 +703,7 @@ int btrfs_get_verity_descriptor(struct inode *inode, void *buf, size_t buf_size)
  *
  * @inode:         inode to read a merkle tree page for
  * @index:         page index relative to the start of the merkle tree
+ * @nowait:        if true, return ERR_PTR(-EAGAIN) if not cached and uptodate
  *
  * The Merkle tree is stored in the filesystem btree, but its pages are cached
  * with a logical position past EOF in the inode's mapping.
@@ -710,7 +711,7 @@ int btrfs_get_verity_descriptor(struct inode *inode, void *buf, size_t buf_size)
  * Returns the page we read, or an ERR_PTR on error.
  */
 static struct page *btrfs_read_merkle_tree_page(struct inode *inode,
-						pgoff_t index)
+						pgoff_t index, bool nowait)
 {
 	struct folio *folio;
 	u64 off = (u64)index << PAGE_SHIFT;
@@ -728,6 +729,10 @@ again:
 	if (!IS_ERR(folio)) {
 		if (folio_test_uptodate(folio))
 			goto out;
+		if (nowait) {
+			folio_put(folio);
+			return ERR_PTR(-EAGAIN);
+		}
 
 		folio_lock(folio);
 		/* Folio was truncated from mapping. */
@@ -743,6 +748,8 @@ again:
 		}
 		goto read_folio;
 	}
+	if (nowait)
+		return ERR_PTR(-EAGAIN);
 
 	folio = filemap_alloc_folio(mapping_gfp_constraint(inode->i_mapping, ~__GFP_FS),
 				    0, NULL);
