@@ -328,30 +328,11 @@ static void end_buffer_async_read(struct buffer_head *bh, int uptodate)
 	} while (tmp != bh);
 	spin_unlock_irqrestore(&first->b_uptodate_lock, flags);
 
-	folio_end_read(folio, folio_uptodate);
+	fsverity_folio_end_read(folio, folio_uptodate);
 	return;
 
 still_busy:
 	spin_unlock_irqrestore(&first->b_uptodate_lock, flags);
-}
-
-struct verify_bh_ctx {
-	struct work_struct work;
-	struct buffer_head *bh;
-	struct fsverity_info *vi;
-};
-
-static void verify_bh(struct work_struct *work)
-{
-	struct verify_bh_ctx *ctx =
-		container_of(work, struct verify_bh_ctx, work);
-	struct buffer_head *bh = ctx->bh;
-	bool valid;
-
-	valid = fsverity_verify_blocks(ctx->vi, bh->b_folio, bh->b_size,
-				       bh_offset(bh));
-	end_buffer_async_read(bh, valid);
-	kfree(ctx);
 }
 
 /*
@@ -362,26 +343,7 @@ static void bh_end_async_read(struct bio *bio)
 {
 	struct buffer_head *bh;
 	bool uptodate = bio_endio_bh(bio, &bh);
-	struct inode *inode = bh->b_folio->mapping->host;
-	struct fsverity_info *vi = NULL;
 
-	/* needed by ext4 */
-	if (bh->b_folio->index < DIV_ROUND_UP(inode->i_size, PAGE_SIZE))
-		vi = fsverity_get_info(inode);
-
-	/* Verify (with fsverity) if needed. */
-	if (vi && uptodate) {
-		struct verify_bh_ctx *ctx = kmalloc_obj(*ctx, GFP_ATOMIC);
-
-		if (ctx) {
-			ctx->bh = bh;
-			ctx->vi = vi;
-			INIT_WORK(&ctx->work, verify_bh);
-			fsverity_enqueue_verify_work(&ctx->work);
-			return;
-		}
-		uptodate = false;
-	}
 	end_buffer_async_read(bh, uptodate);
 }
 
@@ -2385,7 +2347,7 @@ int block_read_full_folio(struct folio *folio, get_block_t *get_block)
 	if (prev)
 		bh_submit(prev, REQ_OP_READ, bh_end_async_read);
 	else
-		folio_end_read(folio, !page_error);
+		fsverity_folio_end_read(folio, !page_error);
 
 	return 0;
 }
