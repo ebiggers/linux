@@ -14,6 +14,7 @@
 #include <linux/compiler.h>
 #include <linux/dax.h>
 #include <linux/fs.h>
+#include <linux/fsverity.h>
 #include <linux/sched/signal.h>
 #include <linux/uaccess.h>
 #include <linux/capability.h>
@@ -2520,7 +2521,8 @@ static void filemap_get_read_batch(struct address_space *mapping,
 
 		if (!folio_batch_add(fbatch, folio))
 			break;
-		if (!folio_test_uptodate(folio))
+		if (!folio_test_uptodate(folio) &&
+		    !fsverity_folio_pending(mapping->host, folio))
 			break;
 		if (folio_test_readahead(folio))
 			break;
@@ -2557,6 +2559,9 @@ static int filemap_read_folio(struct file *file, filler_t filler,
 		return error;
 	if (folio_test_uptodate(folio))
 		return 0;
+	error = fsverity_verify_read_folio(folio);
+	if (error != -EIO)
+		return error;
 	if (file)
 		shrink_readahead_size_eio(&file->f_ra);
 	return -EIO;
@@ -2570,6 +2575,9 @@ static bool filemap_range_uptodate(struct address_space *mapping,
 		return true;
 	/* pipes can't handle partially uptodate pages */
 	if (need_uptodate)
+		return false;
+	/* Uptodate buffers in a folio pending verification aren't verified */
+	if (fsverity_active(mapping->host))
 		return false;
 	if (!mapping->a_ops->is_partially_uptodate)
 		return false;
@@ -2629,8 +2637,13 @@ static int filemap_update_page(struct kiocb *iocb,
 				   need_uptodate))
 		goto unlock;
 
-	error = -EAGAIN;
-	if (iocb->ki_flags & (IOCB_NOIO | IOCB_NOWAIT | IOCB_WAITQ))
+	if (iocb->ki_flags & (IOCB_NOIO | IOCB_NOWAIT | IOCB_WAITQ)) {
+		error = -EAGAIN;
+		goto unlock;
+	}
+
+	if (fsverity_folio_pending(mapping->host, folio) &&
+	    fsverity_verify_pending_folio(folio, false) == 0)
 		goto unlock;
 
 	error = filemap_read_folio(iocb->ki_filp, mapping->a_ops->read_folio,
@@ -2721,12 +2734,13 @@ static int filemap_get_pages(struct kiocb *iocb, size_t count,
 	pgoff_t last_index;
 	struct folio *folio;
 	unsigned int flags;
-	int err = 0;
+	int err;
 
 	/* "last_index" is the index of the folio beyond the end of the read */
 	last_index = round_up(iocb->ki_pos + count,
 			mapping_min_folio_nrbytes(mapping)) >> PAGE_SHIFT;
 retry:
+	err = 0;
 	if (fatal_signal_pending(current))
 		return -EINTR;
 
@@ -2753,11 +2767,29 @@ retry:
 	}
 
 	folio = fbatch->folios[folio_batch_count(fbatch) - 1];
-	if (folio_test_readahead(folio)) {
+	if (folio_test_readahead(folio))
 		err = filemap_readahead(iocb, filp, mapping, folio, last_index);
-		if (err)
-			goto err;
+
+	if (fsverity_active(mapping->host)) {
+		/*
+		 * Verify the folios that are pending verification, then drop
+		 * any folios after the first one that isn't uptodate.  This is
+		 * done after starting async readahead so that the I/O overlaps
+		 * with the hashing.  It must be done even if starting readahead
+		 * failed, since the remaining folios are returned in that case.
+		 */
+		unsigned int n = fsverity_verify_pending_folios(mapping,
+				fbatch->folios, folio_batch_count(fbatch),
+				iocb->ki_flags & (IOCB_NOIO | IOCB_NOWAIT |
+						  IOCB_WAITQ));
+
+		while (folio_batch_count(fbatch) > n + 1)
+			folio_put(fbatch->folios[--fbatch->nr]);
+		folio = fbatch->folios[folio_batch_count(fbatch) - 1];
 	}
+	if (err)
+		goto err;
+
 	if (!folio_test_uptodate(folio)) {
 		if (folio_batch_count(fbatch) > 1) {
 			err = -EAGAIN;
@@ -3552,6 +3584,34 @@ static vm_fault_t filemap_fault_recheck_pte_none(struct vm_fault *vmf)
 	return ret;
 }
 
+/*
+ * Number of pages after a faulting folio of a verity file to verify ahead of
+ * time.  This matches the default fault-around size.
+ */
+#define FAULT_VERIFY_AHEAD_PAGES	(SZ_64K >> PAGE_SHIFT)
+
+/*
+ * After a page fault verified @folio, also verify the following folios that are
+ * pending fs-verity verification.  Fault-around maps only uptodate folios, so
+ * otherwise each page of a verity file would need its own call to
+ * filemap_fault().  This also allows interleaved hashing to be used.
+ *
+ * If @fpin is set, the fault lock was dropped, so blocking is allowed but the
+ * VMA must not be accessed.  Otherwise, don't block, and stop at the VMA's end.
+ */
+static void filemap_fault_verify_ahead(struct vm_fault *vmf,
+				       struct folio *folio, struct file *fpin)
+{
+	pgoff_t start = folio_next_index(folio);
+	pgoff_t end = start + FAULT_VERIFY_AHEAD_PAGES - 1;
+
+	if (!fpin)
+		end = min(end, vma_last_pgoff(vmf->vma));
+	if (start <= end)
+		fsverity_verify_pending_range(folio->mapping, start, end,
+					      !fpin);
+}
+
 /**
  * filemap_fault - read in file data for page fault handling
  * @vmf:	struct vm_fault containing details of the fault
@@ -3667,6 +3727,24 @@ retry_find:
 			goto retry_find;
 		}
 
+		if (fsverity_folio_pending(inode, folio)) {
+			/* Avoid Merkle tree I/O while holding the fault lock */
+			error = fsverity_verify_pending_folio(folio, !fpin);
+			if (error == -EAGAIN) {
+				if (vmf->flags & FAULT_FLAG_RETRY_NOWAIT) {
+					folio_unlock(folio);
+					goto out_retry;
+				}
+				fpin = maybe_unlock_mmap_for_io(vmf, fpin);
+				error = fsverity_verify_pending_folio(folio,
+								      false);
+			}
+			if (!error) {
+				filemap_fault_verify_ahead(vmf, folio, fpin);
+				goto folio_uptodate;
+			}
+		}
+
 		/*
 		 * OK, the folio is really not uptodate. This can be because the
 		 * VMA has the VM_RAND_READ flag set, or because an error
@@ -3674,6 +3752,8 @@ retry_find:
 		 */
 		goto page_not_uptodate;
 	}
+
+folio_uptodate:
 
 	/*
 	 * We've made it this far and we had to drop our mmap_lock, now is the
@@ -4180,7 +4260,9 @@ repeat:
 	}
 
 	/* Someone else locked and filled the page in a very small window */
-	if (folio_test_uptodate(folio)) {
+	if (folio_test_uptodate(folio) ||
+	    (fsverity_folio_pending(mapping->host, folio) &&
+	     fsverity_verify_pending_folio(folio, false) == 0)) {
 		folio_unlock(folio);
 		goto out;
 	}

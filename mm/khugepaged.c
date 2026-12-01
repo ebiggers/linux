@@ -20,6 +20,7 @@
 #include <linux/leafops.h>
 #include <linux/shmem_fs.h>
 #include <linux/dax.h>
+#include <linux/fsverity.h>
 #include <linux/ksm.h>
 #include <linux/pgalloc.h>
 #include <linux/backing-dev.h>
@@ -2266,6 +2267,8 @@ static enum scan_result collapse_file(struct mm_struct *mm, unsigned long addr,
 	mapping_set_update(&xas, mapping);
 
 retry:
+	if (fsverity_active(mapping->host))
+		fsverity_verify_pending_range(mapping, start, end - 1, false);
 	result = SCAN_SUCCEED;
 	do_readahead = false;
 	xas_set_order(&xas, start, HPAGE_PMD_ORDER);
