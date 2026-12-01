@@ -13,6 +13,7 @@
 
 #include <linux/fs.h>
 #include <linux/mm.h>
+#include <linux/pagemap.h>
 #include <crypto/hash_info.h>
 #include <crypto/sha2.h>
 #include <uapi/linux/fsverity.h>
@@ -209,6 +210,14 @@ bool fsverity_verify_blocks(struct fsverity_info *vi, struct folio *folio,
 			    size_t len, size_t offset);
 void fsverity_verify_bio(struct fsverity_info *vi, struct bio *bio);
 void fsverity_enqueue_verify_work(struct work_struct *work);
+void fsverity_end_read_unverified(struct folio *folio);
+int fsverity_verify_pending_folio(struct folio *folio, bool nowait);
+unsigned int fsverity_verify_pending_folios(struct address_space *mapping,
+					    struct folio **folios,
+					    unsigned int nr_folios, bool nowait);
+int fsverity_verify_read_folio(struct folio *folio);
+void fsverity_verify_pending_range(struct address_space *mapping,
+				   pgoff_t start, pgoff_t end, bool nowait);
 void fsverity_fill_zerohash(struct folio *folio, size_t offset, size_t len,
 			    struct fsverity_info *vi);
 
@@ -291,6 +300,37 @@ static inline void fsverity_enqueue_verify_work(struct work_struct *work)
 	WARN_ON_ONCE(1);
 }
 
+static inline void fsverity_end_read_unverified(struct folio *folio)
+{
+	WARN_ON_ONCE(1);
+	folio_end_read(folio, false);
+}
+
+static inline int fsverity_verify_pending_folio(struct folio *folio,
+						bool nowait)
+{
+	return folio_test_uptodate(folio) ? 0 : -EIO;
+}
+
+static inline unsigned int
+fsverity_verify_pending_folios(struct address_space *mapping,
+			       struct folio **folios, unsigned int nr_folios,
+			       bool nowait)
+{
+	return 0;
+}
+
+static inline int fsverity_verify_read_folio(struct folio *folio)
+{
+	return -EIO;
+}
+
+static inline void fsverity_verify_pending_range(struct address_space *mapping,
+						 pgoff_t start, pgoff_t end,
+						 bool nowait)
+{
+}
+
 static inline void fsverity_fill_zerohash(struct folio *folio, size_t offset,
 		size_t len, struct fsverity_info *vi)
 {
@@ -298,6 +338,57 @@ static inline void fsverity_fill_zerohash(struct folio *folio, size_t offset,
 }
 
 #endif	/* !CONFIG_FS_VERITY */
+
+/**
+ * fsverity_folio_needs_verify() - does a just-read folio need verification?
+ * @folio: a locked pagecache folio whose read has just completed successfully
+ *
+ * Return: true if @folio is a data folio of a file on which fs-verity is active
+ */
+static inline bool fsverity_folio_needs_verify(const struct folio *folio)
+{
+	const struct inode *inode = folio->mapping->host;
+
+	return fsverity_active(inode) && folio_pos(folio) < i_size_read(inode);
+}
+
+/**
+ * fsverity_folio_end_read() - end read on a pagecache folio
+ * @folio: the locked, non-uptodate pagecache folio
+ * @success: true if the folio's data was read successfully
+ *
+ * Filesystems that read data directly into the pagecache can call this instead
+ * of folio_end_read() from their read completion, in any context.  It's
+ * equivalent to folio_end_read(), except that if @success is true and @folio
+ * is a data folio of a verity file, the folio is left pending verification
+ * (see fsverity_end_read_unverified()) rather than being marked uptodate.
+ * When CONFIG_FS_VERITY=n, this is simply folio_end_read().
+ *
+ * Context: Any context except NMI.
+ */
+static inline void fsverity_folio_end_read(struct folio *folio, bool success)
+{
+	if (success && fsverity_folio_needs_verify(folio))
+		fsverity_end_read_unverified(folio);
+	else
+		folio_end_read(folio, success);
+}
+
+/**
+ * fsverity_folio_pending() - is a folio pending fs-verity verification?
+ * @inode: the inode that owns @folio
+ * @folio: the pagecache folio
+ *
+ * Return: true if @folio is a data folio of a verity file whose read completed
+ *	   via fsverity_end_read_unverified() and which hasn't been verified yet
+ */
+static inline bool fsverity_folio_pending(const struct inode *inode,
+					  const struct folio *folio)
+{
+	return unlikely(folio_test_need_verify(folio)) &&
+	       fsverity_active(inode) &&
+	       folio_pos(folio) < i_size_read(inode);
+}
 
 static inline bool fsverity_verify_folio(struct fsverity_info *vi,
 					 struct folio *folio)

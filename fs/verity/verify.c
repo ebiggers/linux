@@ -9,7 +9,10 @@
 
 #include <linux/bio.h>
 #include <linux/export.h>
+#include <linux/folio_batch.h>
 #include <linux/fserror.h>
+#include <linux/highmem.h>
+#include <linux/pagemap.h>
 
 #define FS_VERITY_MAX_PENDING_BLOCKS 2
 
@@ -522,4 +525,269 @@ void __init fsverity_init_workqueue(void)
 						  num_online_cpus());
 	if (!fsverity_read_workqueue)
 		panic("failed to allocate fsverity_read_queue");
+}
+
+/*
+ * Verify data in a batch of locked, non-uptodate folios.  Each entry of
+ * @results is set to 0 if the corresponding folio is valid, -EAGAIN if @nowait
+ * is true and a needed Merkle tree page isn't cached, or -EIO on error.
+ * Passing multiple folios allows interleaved hashing to be used across folios
+ * even when each folio contains only a single Merkle tree block.
+ */
+static void fsverity_verify_folios(struct fsverity_info *vi,
+				   struct folio **folios,
+				   unsigned int nr_folios, int *results,
+				   bool nowait)
+{
+	struct fsverity_verification_context ctx;
+	unsigned int i;
+
+	fsverity_init_verification_context(&ctx, vi);
+	for (i = 0; i < nr_folios; i++)
+		results[i] = 0;
+
+	for (i = 0; i < nr_folios; i++)
+		fsverity_add_data_blocks(&ctx, folios[i], folio_size(folios[i]),
+					 0, i, results, nowait);
+	fsverity_verify_pending_blocks(&ctx, results, nowait);
+}
+
+/**
+ * fsverity_end_read_unverified() - end read on a folio pending verification
+ * @folio: the locked, non-uptodate pagecache folio
+ *
+ * When all reads against a verity file's data folio have completed
+ * successfully, filesystems can call this instead of folio_end_read() to defer
+ * verification to the task that accesses the folio.  This sets PG_need_verify
+ * (leaving PG_uptodate clear) and unlocks the folio.  The folio will be
+ * verified and marked uptodate when it is accessed.  Most filesystems should
+ * use fsverity_folio_end_read() instead of calling this directly.
+ *
+ * The folio's data must be final (e.g. already decrypted and decompressed), and
+ * the folio must start before EOF of an inode on which fs-verity is active.
+ * Otherwise the folio would never be verified and become uptodate.
+ *
+ * Context: Any context except NMI.
+ */
+void fsverity_end_read_unverified(struct folio *folio)
+{
+	VM_WARN_ON_ONCE_FOLIO(!folio_test_locked(folio), folio);
+	VM_WARN_ON_ONCE_FOLIO(folio_test_uptodate(folio), folio);
+	VM_WARN_ON_ONCE_FOLIO(!fsverity_folio_needs_verify(folio), folio);
+
+	folio_set_need_verify(folio);
+	folio_unlock(folio);
+}
+EXPORT_SYMBOL_GPL(fsverity_end_read_unverified);
+
+static void fsverity_finish_pending_folio(struct folio *folio, bool valid)
+{
+	if (likely(valid)) {
+		folio_mark_uptodate(folio);
+		/*
+		 * Order setting PG_uptodate before clearing PG_need_verify, so
+		 * that lockless readers that see !PG_uptodate && !PG_need_verify
+		 * can't miss a concurrent verification succeeding.  Pairs with
+		 * smp_rmb() in fsverity_verify_read_folio().
+		 */
+		smp_wmb();
+		folio_clear_need_verify(folio);
+	} else {
+		folio_clear_need_verify(folio);
+		/*
+		 * Release any filesystem private data (e.g. uptodate
+		 * buffer_heads) so that a retry re-reads the data from disk.
+		 */
+		filemap_release_folio(folio, 0);
+	}
+}
+
+/**
+ * fsverity_verify_pending_folio() - verify a folio pending verification
+ * @folio: the locked pagecache folio, with a valid ->mapping
+ * @nowait: if true, don't sleep or do I/O to read Merkle tree pages
+ *
+ * If @folio is pending verification (see fsverity_folio_pending()), verify it
+ * and mark it uptodate if valid.
+ *
+ * Context: Process context.  May sleep unless @nowait is true.
+ * Return: 0 if the folio is now uptodate, -EAGAIN if @nowait is true and a
+ *	   needed Merkle tree page isn't cached, or -EIO otherwise.
+ */
+int fsverity_verify_pending_folio(struct folio *folio, bool nowait)
+{
+	struct inode *inode = folio->mapping->host;
+	struct fsverity_info *vi;
+	int result;
+
+	if (folio_test_uptodate(folio))
+		return 0;
+	if (!fsverity_folio_pending(inode, folio))
+		return -EIO;
+	/*
+	 * Some filesystems set S_VERITY when loading the inode, while the
+	 * fsverity_info is loaded only when the file is opened.  So in
+	 * principle, data could be read through a path that doesn't open the
+	 * file and be left pending verification with no fsverity_info yet.
+	 * Such data can't be verified, so just fail.  The folio stays pending,
+	 * so it can still be verified once the file has been opened.
+	 */
+	vi = fsverity_get_info(inode);
+	if (unlikely(!vi))
+		return -EIO;
+	fsverity_verify_folios(vi, &folio, 1, &result, nowait);
+	if (result != -EAGAIN)
+		fsverity_finish_pending_folio(folio, result == 0);
+	return result;
+}
+EXPORT_SYMBOL_GPL(fsverity_verify_pending_folio);
+
+/**
+ * fsverity_verify_pending_folios() - verify a batch of pagecache folios
+ * @mapping: the address_space of a verity file
+ * @folios: array of referenced, contiguous pagecache folios
+ * @nr_folios: number of folios in @folios
+ * @nowait: if true, don't sleep or do I/O to read Merkle tree pages
+ *
+ * Verify the folios in @folios that are pending verification, in batches so
+ * that interleaved hashing can be used.  The folios are only trylocked, so the
+ * caller must handle the folio that this stops at in the normal way.
+ *
+ * Context: Process context.  May sleep unless @nowait is true.
+ * Return: the number of leading folios in @folios that are now uptodate
+ */
+unsigned int fsverity_verify_pending_folios(struct address_space *mapping,
+					    struct folio **folios,
+					    unsigned int nr_folios, bool nowait)
+{
+	struct inode *inode = mapping->host;
+	struct fsverity_info *vi = NULL;
+	unsigned int done = 0;
+
+	while (done < nr_folios) {
+		struct folio *batch[FS_VERITY_MAX_PENDING_BLOCKS];
+		int results[FS_VERITY_MAX_PENDING_BLOCKS];
+		unsigned int i = done, n = 0, j;
+
+		while (i < nr_folios && n < ARRAY_SIZE(batch)) {
+			struct folio *folio = folios[i];
+
+			if (folio_test_uptodate(folio)) {
+				if (n)
+					break;
+				done = ++i;
+				continue;
+			}
+			if (!fsverity_folio_pending(inode, folio) ||
+			    !folio_trylock(folio))
+				break;
+			if (folio->mapping != mapping) {
+				folio_unlock(folio);
+				break;
+			}
+			if (folio_test_uptodate(folio)) {
+				folio_unlock(folio);
+				if (n)
+					break;
+				done = ++i;
+				continue;
+			}
+			if (!fsverity_folio_pending(inode, folio)) {
+				folio_unlock(folio);
+				break;
+			}
+			batch[n++] = folio;
+			i++;
+			/* A large folio can fill the hashing pipeline by itself */
+			if (folio_test_large(folio))
+				break;
+		}
+		if (n == 0)
+			break;
+
+		if (!vi)
+			vi = fsverity_get_info(inode);
+		if (unlikely(!vi)) {
+			/* See fsverity_verify_pending_folio() */
+			for (j = 0; j < n; j++)
+				folio_unlock(batch[j]);
+			break;
+		}
+		fsverity_verify_folios(vi, batch, n, results, nowait);
+		for (j = 0; j < n; j++) {
+			if (results[j] != -EAGAIN)
+				fsverity_finish_pending_folio(batch[j],
+							      results[j] == 0);
+			folio_unlock(batch[j]);
+		}
+		for (j = 0; j < n; j++) {
+			if (results[j])
+				return done;
+			done++;
+		}
+	}
+	return done;
+}
+
+/**
+ * fsverity_verify_pending_range() - verify cached folios pending verification
+ * @mapping: the address_space of a verity file
+ * @start: index of the first page to consider
+ * @end: index of the last page to consider (inclusive)
+ * @nowait: if true, don't sleep or do I/O to read Merkle tree pages
+ *
+ * Opportunistically verify the cached folios in the given range that are
+ * pending verification, stopping at the first gap in the pagecache or at the
+ * first folio that can't be verified right away.  This is for when the folios
+ * are expected to be accessed soon in a way that doesn't verify them, e.g. by
+ * page fault-around, which maps only uptodate folios.
+ *
+ * Context: Process context.  May sleep unless @nowait is true.
+ */
+void fsverity_verify_pending_range(struct address_space *mapping,
+				   pgoff_t start, pgoff_t end, bool nowait)
+{
+	struct folio_batch fbatch;
+	unsigned int nr, done;
+
+	folio_batch_init(&fbatch);
+	while ((nr = filemap_get_folios_contig(mapping, &start, end,
+					       &fbatch)) != 0) {
+		done = fsverity_verify_pending_folios(mapping, fbatch.folios,
+						      nr, nowait);
+		folio_batch_release(&fbatch);
+		if (done < nr)
+			break;
+	}
+}
+
+/**
+ * fsverity_verify_read_folio() - verify a folio after waiting for its read
+ * @folio: the referenced, unlocked, non-uptodate pagecache folio
+ *
+ * This is for use after waiting for a read of @folio to complete, in case the
+ * read completed with fsverity_end_read_unverified().
+ *
+ * Context: Process context.  May sleep.
+ * Return: 0 if the folio is now uptodate, AOP_TRUNCATED_PAGE if it was
+ *	   truncated, -EINTR if interrupted by a fatal signal, or -EIO otherwise.
+ */
+int fsverity_verify_read_folio(struct folio *folio)
+{
+	int err;
+
+	if (!folio_test_need_verify(folio)) {
+		/* Pairs with smp_wmb() in fsverity_finish_pending_folio() */
+		smp_rmb();
+		return folio_test_uptodate(folio) ? 0 : -EIO;
+	}
+	err = folio_lock_killable(folio);
+	if (err)
+		return err;
+	if (unlikely(!folio->mapping))
+		err = AOP_TRUNCATED_PAGE;
+	else
+		err = fsverity_verify_pending_folio(folio, false);
+	folio_unlock(folio);
+	return err;
 }
