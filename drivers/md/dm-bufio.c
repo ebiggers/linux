@@ -978,6 +978,7 @@ struct dm_bufio_client {
 	s8 sectors_per_block_bits;
 
 	bool no_sleep;
+	blk_opf_t io_flags;	/* REQ_* flags added to all buffer I/O */
 	struct mutex lock;
 	spinlock_t spinlock;
 
@@ -1285,13 +1286,13 @@ static void dmio_complete(unsigned long error, unsigned long unsup, void *contex
 	b->end_io(b, unlikely(error != 0) ? BLK_STS_IOERR : unlikely(unsup != 0) ? BLK_STS_NOTSUPP : 0);
 }
 
-static void use_dmio(struct dm_buffer *b, enum req_op op, sector_t sector,
+static void use_dmio(struct dm_buffer *b, blk_opf_t opf, sector_t sector,
 		     unsigned int n_sectors, unsigned int offset,
 		     unsigned short ioprio)
 {
 	int r;
 	struct dm_io_request io_req = {
-		.bi_opf = op,
+		.bi_opf = opf,
 		.notify.fn = dmio_complete,
 		.notify.context = b,
 		.client = b->c->dm_io,
@@ -1330,7 +1331,7 @@ static void bio_complete(struct bio *bio)
  * from bio_kmalloc(1, ...); otherwise a bio is allocated here, falling back to
  * dm-io if that fails.
  */
-static void use_bio(struct dm_buffer *b, struct bio *bio, enum req_op op,
+static void use_bio(struct dm_buffer *b, struct bio *bio, blk_opf_t opf,
 		    sector_t sector, unsigned int n_sectors,
 		    unsigned int offset, unsigned short ioprio)
 {
@@ -1340,11 +1341,11 @@ static void use_bio(struct dm_buffer *b, struct bio *bio, enum req_op op,
 	if (!bio) {
 		bio = bio_kmalloc(1, GFP_NOWAIT);
 		if (!bio) {
-			use_dmio(b, op, sector, n_sectors, offset, ioprio);
+			use_dmio(b, opf, sector, n_sectors, offset, ioprio);
 			return;
 		}
 	}
-	bio_init_inline(bio, b->c->bdev, 1, op);
+	bio_init_inline(bio, b->c->bdev, 1, opf);
 	bio->bi_iter.bi_sector = sector;
 	bio->bi_end_io = bio_complete;
 	bio->bi_private = b;
@@ -1380,6 +1381,7 @@ static void __submit_io(struct dm_buffer *b, enum req_op op,
 			void (*end_io)(struct dm_buffer *, blk_status_t),
 			struct bio *bio)
 {
+	blk_opf_t opf = op | b->c->io_flags;
 	unsigned int n_sectors;
 	sector_t sector;
 	unsigned int offset, end, align;
@@ -1409,11 +1411,11 @@ static void __submit_io(struct dm_buffer *b, enum req_op op,
 	}
 
 	if (b->data_mode != DATA_MODE_VMALLOC) {
-		use_bio(b, bio, op, sector, n_sectors, offset, ioprio);
+		use_bio(b, bio, opf, sector, n_sectors, offset, ioprio);
 	} else {
 		if (WARN_ON_ONCE(bio))
 			kfree(bio);
-		use_dmio(b, op, sector, n_sectors, offset, ioprio);
+		use_dmio(b, opf, sector, n_sectors, offset, ioprio);
 	}
 }
 
@@ -2595,6 +2597,8 @@ struct dm_bufio_client *dm_bufio_client_create(struct block_device *bdev, unsign
 		c->no_sleep = true;
 		static_branch_inc(&no_sleep_enabled);
 	}
+	if (flags & DM_BUFIO_CLIENT_META)
+		c->io_flags |= REQ_META;
 
 	mutex_init(&c->lock);
 	spin_lock_init(&c->spinlock);
