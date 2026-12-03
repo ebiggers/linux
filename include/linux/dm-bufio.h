@@ -22,6 +22,13 @@ struct dm_buffer;
  * Flags for dm_bufio_client_create
  */
 #define DM_BUFIO_CLIENT_NO_SLEEP 0x1
+/*
+ * The buffers hold metadata shared by many users, so issue their I/O with
+ * REQ_META.  This makes blk-cgroup controllers dispatch it without delay
+ * (charging the issuing cgroup afterwards), avoiding priority inversion when
+ * a throttled task issues I/O that other tasks then wait for.
+ */
+#define DM_BUFIO_CLIENT_META	0x2
 
 /*
  * Create a buffered IO cache on a given device
