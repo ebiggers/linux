@@ -711,32 +711,35 @@ static void verity_end_io(struct bio *bio)
 	}
 }
 
+/* Return the prefetch cluster size in blocks. */
+static unsigned int verity_prefetch_cluster(struct dm_verity *v)
+{
+	return READ_ONCE(dm_verity_prefetch_cluster) >> v->data_dev_block_bits;
+}
+
 /*
- * Prefetch buffers for the specified io.
+ * Prefetch buffers for the specified range of data blocks.
  * The root buffer is not prefetched, it is assumed that it will be cached
  * all the time.
+ *
+ * Returns false if dm-bufio cut the prefetch short, which can happen only
+ * when called from a bio submission path; see dm_bufio_prefetch_with_ioprio().
  */
-static void verity_prefetch_io(struct work_struct *work)
+static bool verity_prefetch_blocks(struct dm_verity *v, sector_t block,
+				   unsigned int n_blocks, unsigned short ioprio,
+				   unsigned int cluster)
 {
-	struct dm_verity_prefetch_work *pw =
-		container_of(work, struct dm_verity_prefetch_work, work);
-	struct dm_verity *v = pw->v;
 	int i;
 
 	for (i = v->levels - 2; i >= 0; i--) {
 		sector_t hash_block_start;
 		sector_t hash_block_end;
 
-		verity_hash_at_level(v, pw->block, i, &hash_block_start, NULL);
-		verity_hash_at_level(v, pw->block + pw->n_blocks - 1, i, &hash_block_end, NULL);
+		verity_hash_at_level(v, block, i, &hash_block_start, NULL);
+		verity_hash_at_level(v, block + n_blocks - 1, i,
+				     &hash_block_end, NULL);
 
-		if (!i) {
-			unsigned int cluster = READ_ONCE(dm_verity_prefetch_cluster);
-
-			cluster >>= v->data_dev_block_bits;
-			if (unlikely(!cluster))
-				goto no_prefetch_cluster;
-
+		if (!i && cluster > 1) {
 			if (unlikely(cluster & (cluster - 1)))
 				cluster = 1 << __fls(cluster);
 
@@ -745,12 +748,22 @@ static void verity_prefetch_io(struct work_struct *work)
 			if (unlikely(hash_block_end >= v->hash_end))
 				hash_block_end = v->hash_end - 1;
 		}
-no_prefetch_cluster:
-		dm_bufio_prefetch_with_ioprio(v->bufio, hash_block_start,
-					hash_block_end - hash_block_start + 1,
-					pw->ioprio);
+		if (!dm_bufio_prefetch_with_ioprio(v->bufio, hash_block_start,
+						   hash_block_end - hash_block_start + 1,
+						   ioprio))
+			return false;
 	}
+	return true;
+}
 
+static void verity_prefetch_io(struct work_struct *work)
+{
+	struct dm_verity_prefetch_work *pw =
+		container_of(work, struct dm_verity_prefetch_work, work);
+	struct dm_verity *v = pw->v;
+
+	verity_prefetch_blocks(v, pw->block, pw->n_blocks, pw->ioprio,
+			       verity_prefetch_cluster(v));
 	kfree(pw);
 }
 
@@ -803,6 +816,8 @@ static void verity_submit_prefetch(struct dm_verity *v, struct dm_verity_io *io,
 {
 	sector_t block = io->block;
 	unsigned int n_blocks = io->n_blocks;
+	unsigned int cluster;
+	gfp_t gfp = GFP_NOIO | __GFP_NORETRY | __GFP_NOMEMALLOC | __GFP_NOWARN;
 	struct dm_verity_prefetch_work *pw;
 
 	/* If levels <= 1 or n_blocks == 0, there is nothing to prefetch. */
@@ -823,15 +838,49 @@ static void verity_submit_prefetch(struct dm_verity *v, struct dm_verity_io *io,
 
 	/*
 	 * If all the hash blocks needed for this bio are already in the
-	 * dm-bufio cache, avoid the overhead of queueing prefetch work.  This
-	 * is just a heuristic; the blocks may be evicted before they are used,
-	 * in which case verification just reads them itself.
+	 * dm-bufio cache, skip prefetching (avoiding both unneeded higher-level
+	 * hash lookups/reads and kworker overhead).  This is just a heuristic;
+	 * the blocks may be evicted before they are used, in which case
+	 * verification just reads them itself.
 	 */
 	if (verity_hash_blocks_cached(v, block, n_blocks))
 		return;
 
-	pw = kmalloc_obj(struct dm_verity_prefetch_work,
-			 GFP_NOIO | __GFP_NORETRY | __GFP_NOMEMALLOC | __GFP_NOWARN);
+	/*
+	 * When cluster prefetching is disabled (cluster <= 1, e.g.
+	 * prefetch_cluster=0), prefetch inline so the hash read bios are queued
+	 * on current->bio_list right ahead of the data bio without kworker
+	 * overhead.  When cluster > 1, keep using verify_wq so dm-bufio can use
+	 * blk_start_plug() to merge the contiguous hash block reads into a
+	 * single I/O.
+	 *
+	 * Inline prefetching leaves new buffers in the dm-bufio cache whose read
+	 * bios aren't dispatched until verity_map() returns.  Another task may
+	 * wait for such a read while holding the dm-bufio client lock (e.g. when
+	 * evicting the buffer), so this task must not wait for that lock before
+	 * they're dispatched.  dm-bufio only trylocks it here, and the block
+	 * layer dispatches the hash bios (which go to a lower device) before
+	 * mapping any further bios to this target.
+	 *
+	 * If the inline prefetch is cut short (e.g. because the dm-bufio client
+	 * lock is contended), fall back to prefetching from verify_wq, which can
+	 * wait for the lock.  Otherwise the skipped hash blocks would be read
+	 * synchronously during verification, i.e. only after the data has been
+	 * read.  The hash blocks that the inline prefetch already handled are
+	 * just cache hits for the worker.
+	 */
+	cluster = verity_prefetch_cluster(v);
+	if (cluster <= 1) {
+		if (verity_prefetch_blocks(v, block, n_blocks, ioprio, cluster))
+			return;
+		/*
+		 * Some hash read bios may already be queued on
+		 * current->bio_list, so don't sleep in the allocation.
+		 */
+		gfp = GFP_NOWAIT | __GFP_NOMEMALLOC | __GFP_NOWARN;
+	}
+
+	pw = kmalloc_obj(struct dm_verity_prefetch_work, gfp);
 
 	if (!pw)
 		return;
