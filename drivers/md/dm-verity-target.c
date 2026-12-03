@@ -754,12 +754,70 @@ no_prefetch_cluster:
 	kfree(pw);
 }
 
+/*
+ * Return true if verity_hash_for_block() is expected to find all the hash
+ * blocks it needs for [block, block + n_blocks) in the dm-bufio cache, so that
+ * there is no point in prefetching.  Like verity_prefetch_io(), assume that the
+ * root hash block is always cached.
+ *
+ * Hash blocks whose reads are still in flight are treated as missing, since
+ * dm_bufio_get() doesn't return them.  The resulting prefetch is a no-op for
+ * those blocks.
+ *
+ * This is called from verity_map().  dm_bufio_get() is safe to call there, but
+ * note that it may take the dm-bufio client lock to free a buffer that had a
+ * read error.
+ */
+static bool verity_hash_blocks_cached(struct dm_verity *v, sector_t block,
+				      unsigned int n_blocks)
+{
+	int i;
+
+	for (i = 0; i < v->levels - 1; i++) {
+		sector_t hash_block_start, hash_block_end, blk;
+		bool check_verified = (i == 0 && v->levels > 2);
+		bool all_verified = true;
+
+		verity_hash_at_level(v, block, i, &hash_block_start, NULL);
+		verity_hash_at_level(v, block + n_blocks - 1, i,
+				     &hash_block_end, NULL);
+
+		for (blk = hash_block_start; blk <= hash_block_end; blk++) {
+			struct dm_buffer *buf;
+
+			if (IS_ERR_OR_NULL(dm_bufio_get(v->bufio, blk, &buf)))
+				return false;
+			if (check_verified && all_verified) {
+				struct buffer_aux *aux =
+					dm_bufio_get_aux_data(buf);
+
+				if (!aux->hash_verified)
+					all_verified = false;
+			}
+			dm_bufio_release(buf);
+		}
+
+		/*
+		 * If all the level-0 hash blocks are cached and verified, then
+		 * verity_hash_for_block() won't access any higher levels.
+		 */
+		if (check_verified && all_verified)
+			return true;
+	}
+	/* All the non-root hash blocks are cached. */
+	return true;
+}
+
 static void verity_submit_prefetch(struct dm_verity *v, struct dm_verity_io *io,
 				   unsigned short ioprio)
 {
 	sector_t block = io->block;
 	unsigned int n_blocks = io->n_blocks;
 	struct dm_verity_prefetch_work *pw;
+
+	/* If levels <= 1 or n_blocks == 0, there is nothing to prefetch. */
+	if (v->levels <= 1 || !n_blocks)
+		return;
 
 	if (v->validated_blocks) {
 		while (n_blocks && test_bit(block, v->validated_blocks)) {
@@ -772,6 +830,15 @@ static void verity_submit_prefetch(struct dm_verity *v, struct dm_verity_io *io,
 		if (!n_blocks)
 			return;
 	}
+
+	/*
+	 * If all the hash blocks needed for this bio are already in the
+	 * dm-bufio cache, avoid the overhead of queueing prefetch work.  This
+	 * is just a heuristic; the blocks may be evicted before they are used,
+	 * in which case verification just reads them itself.
+	 */
+	if (verity_hash_blocks_cached(v, block, n_blocks))
+		return;
 
 	pw = kmalloc_obj(struct dm_verity_prefetch_work,
 			 GFP_NOIO | __GFP_NORETRY | __GFP_NOMEMALLOC | __GFP_NOWARN);
