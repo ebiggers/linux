@@ -1024,6 +1024,14 @@ static void dm_bufio_lock(struct dm_bufio_client *c)
 		mutex_lock_nested(&c->lock, dm_bufio_in_request());
 }
 
+static bool dm_bufio_trylock(struct dm_bufio_client *c)
+{
+	if (static_branch_unlikely(&no_sleep_enabled) && c->no_sleep)
+		return spin_trylock_bh(&c->spinlock);
+	else
+		return mutex_trylock(&c->lock);
+}
+
 static void dm_bufio_unlock(struct dm_bufio_client *c)
 {
 	if (static_branch_unlikely(&no_sleep_enabled) && c->no_sleep)
@@ -1317,18 +1325,24 @@ static void bio_complete(struct bio *bio)
 	b->end_io(b, status);
 }
 
-static void use_bio(struct dm_buffer *b, enum req_op op, sector_t sector,
-		    unsigned int n_sectors, unsigned int offset,
-		    unsigned short ioprio)
+/*
+ * Submit the I/O using a bio.  If @bio is non-NULL, it is a preallocated bio
+ * from bio_kmalloc(1, ...); otherwise a bio is allocated here, falling back to
+ * dm-io if that fails.
+ */
+static void use_bio(struct dm_buffer *b, struct bio *bio, enum req_op op,
+		    sector_t sector, unsigned int n_sectors,
+		    unsigned int offset, unsigned short ioprio)
 {
-	struct bio *bio;
 	char *ptr;
 	unsigned int len;
 
-	bio = bio_kmalloc(1, GFP_NOWAIT);
 	if (!bio) {
-		use_dmio(b, op, sector, n_sectors, offset, ioprio);
-		return;
+		bio = bio_kmalloc(1, GFP_NOWAIT);
+		if (!bio) {
+			use_dmio(b, op, sector, n_sectors, offset, ioprio);
+			return;
+		}
 	}
 	bio_init_inline(bio, b->c->bdev, 1, op);
 	bio->bi_iter.bi_sector = sector;
@@ -1357,8 +1371,14 @@ static inline sector_t block_to_sector(struct dm_bufio_client *c, sector_t block
 	return sector;
 }
 
-static void submit_io(struct dm_buffer *b, enum req_op op, unsigned short ioprio,
-		      void (*end_io)(struct dm_buffer *, blk_status_t))
+/*
+ * Submit I/O on the buffer.  @bio may be a preallocated bio to use; in that case
+ * the buffer must not be vmalloc'ed, as that requires dm-io.
+ */
+static void __submit_io(struct dm_buffer *b, enum req_op op,
+			unsigned short ioprio,
+			void (*end_io)(struct dm_buffer *, blk_status_t),
+			struct bio *bio)
 {
 	unsigned int n_sectors;
 	sector_t sector;
@@ -1388,10 +1408,19 @@ static void submit_io(struct dm_buffer *b, enum req_op op, unsigned short ioprio
 		n_sectors = (end - offset) >> SECTOR_SHIFT;
 	}
 
-	if (b->data_mode != DATA_MODE_VMALLOC)
-		use_bio(b, op, sector, n_sectors, offset, ioprio);
-	else
+	if (b->data_mode != DATA_MODE_VMALLOC) {
+		use_bio(b, bio, op, sector, n_sectors, offset, ioprio);
+	} else {
+		if (WARN_ON_ONCE(bio))
+			kfree(bio);
 		use_dmio(b, op, sector, n_sectors, offset, ioprio);
+	}
+}
+
+static void submit_io(struct dm_buffer *b, enum req_op op, unsigned short ioprio,
+		      void (*end_io)(struct dm_buffer *, blk_status_t))
+{
+	__submit_io(b, op, ioprio, end_io, NULL);
 }
 
 /*
@@ -1753,6 +1782,7 @@ static void cache_put_and_wake(struct dm_bufio_client *c,
 /*
  * This assumes you have already checked the cache to see if the buffer
  * is already present (it will recheck after dropping the lock for allocation).
+ * @write_list may be NULL to skip the dirty buffer watermark check.
  */
 static struct dm_buffer *__bufio_new(struct dm_bufio_client *c,
 				     struct buffer_tree *tree, sector_t block,
@@ -1781,7 +1811,8 @@ static struct dm_buffer *__bufio_new(struct dm_bufio_client *c,
 		goto found_buffer;
 	}
 
-	__check_watermark(c, write_list);
+	if (write_list)
+		__check_watermark(c, write_list);
 
 	b = new_b;
 	atomic_set(&b->hold_count, 1);
@@ -1966,18 +1997,30 @@ void *dm_bufio_new(struct dm_bufio_client *c, sector_t block,
 }
 EXPORT_SYMBOL_GPL(dm_bufio_new);
 
-static void __dm_bufio_prefetch(struct dm_bufio_client *c,
+static bool __dm_bufio_prefetch(struct dm_bufio_client *c,
 			sector_t block, unsigned int n_blocks,
 			unsigned short ioprio)
 {
+	bool in_request = dm_bufio_in_request();
+	bool completed = true;
 	struct blk_plug plug;
+	struct bio *bio = NULL;
 
 	LIST_HEAD(write_list);
 
-	if (WARN_ON_ONCE(dm_bufio_in_request()))
-		return; /* should never happen */
-
-	blk_start_plug(&plug);
+	/*
+	 * When called from a bio submission path (current->bio_list != NULL),
+	 * operate in best-effort mode that never waits for I/O, memory, or the
+	 * client lock, to avoid deadlocking with bios queued on
+	 * current->bio_list.  Skip prefetching if block_size exceeds
+	 * KMALLOC_MAX_SIZE, as that would require vmalloc and dm-io.
+	 */
+	if (in_request) {
+		if (c->block_size > KMALLOC_MAX_SIZE)
+			return false;
+	} else {
+		blk_start_plug(&plug);
+	}
 
 	for (; n_blocks--; block++) {
 		struct buffer_tree *tree;
@@ -1992,44 +2035,65 @@ static void __dm_bufio_prefetch(struct dm_bufio_client *c,
 			continue;
 		}
 
-		dm_bufio_lock(c);
+		if (in_request) {
+			if (!bio) {
+				bio = bio_kmalloc(1, GFP_NOWAIT | __GFP_NOMEMALLOC);
+				if (!bio) {
+					completed = false;
+					break;
+				}
+			}
+			if (!dm_bufio_trylock(c)) {
+				completed = false;
+				break;
+			}
+		} else {
+			dm_bufio_lock(c);
+		}
+
 		b = __bufio_new(c, tree, block, NF_PREFETCH, &need_submit,
-				&write_list);
-		if (unlikely(!list_empty(&write_list))) {
-			dm_bufio_unlock(c);
+				in_request ? NULL : &write_list);
+		dm_bufio_unlock(c);
+
+		if (!in_request && unlikely(!list_empty(&write_list))) {
 			blk_finish_plug(&plug);
 			__flush_write_list(&write_list);
 			blk_start_plug(&plug);
-			dm_bufio_lock(c);
 		}
-		if (unlikely(b != NULL)) {
-			dm_bufio_unlock(c);
-
-			if (need_submit)
-				submit_io(b, REQ_OP_READ, ioprio, read_endio);
+		if (b) {
+			if (need_submit) {
+				/*
+				 * When in_request, c->block_size <=
+				 * KMALLOC_MAX_SIZE and NF_PREFETCH uses
+				 * __GFP_NORETRY, so b is never vmalloc'ed and
+				 * __submit_io() always uses @bio without
+				 * falling back to dm-io.
+				 */
+				__submit_io(b, REQ_OP_READ, ioprio, read_endio,
+					    bio);
+				bio = NULL;
+			}
 			dm_bufio_release(b);
 
-			cond_resched();
-
-			if (!n_blocks)
-				goto flush_plug;
-			dm_bufio_lock(c);
+			if (!in_request)
+				cond_resched();
 		}
-		dm_bufio_unlock(c);
 	}
 
-flush_plug:
-	blk_finish_plug(&plug);
+	kfree(bio);
+	if (!in_request)
+		blk_finish_plug(&plug);
+	return completed;
 }
 
 void dm_bufio_prefetch(struct dm_bufio_client *c, sector_t block, unsigned int n_blocks)
 {
-	return __dm_bufio_prefetch(c, block, n_blocks, IOPRIO_DEFAULT);
+	__dm_bufio_prefetch(c, block, n_blocks, IOPRIO_DEFAULT);
 }
 EXPORT_SYMBOL_GPL(dm_bufio_prefetch);
 
-void dm_bufio_prefetch_with_ioprio(struct dm_bufio_client *c, sector_t block,
-				unsigned int n_blocks, unsigned short ioprio)
+bool dm_bufio_prefetch_with_ioprio(struct dm_bufio_client *c, sector_t block,
+				   unsigned int n_blocks, unsigned short ioprio)
 {
 	return __dm_bufio_prefetch(c, block, n_blocks, ioprio);
 }
@@ -2049,7 +2113,18 @@ void dm_bufio_release(struct dm_buffer *b)
 	    !test_bit_acquire(B_READING, &b->state) &&
 	    !test_bit(B_WRITING, &b->state) &&
 	    !test_bit(B_DIRTY, &b->state)) {
-		dm_bufio_lock(c);
+		/*
+		 * Don't wait for the client lock in a bio submission path, as
+		 * its holder may be waiting for a read queued on
+		 * current->bio_list.  If the lock is contended, just leave the
+		 * buffer in the cache for a later release or eviction to free.
+		 */
+		if (dm_bufio_in_request()) {
+			if (!dm_bufio_trylock(c))
+				goto put;
+		} else {
+			dm_bufio_lock(c);
+		}
 
 		/* cache remove can fail if there are other holders */
 		if (cache_remove(&c->cache, tree, b)) {
@@ -2061,6 +2136,7 @@ void dm_bufio_release(struct dm_buffer *b)
 		dm_bufio_unlock(c);
 	}
 
+put:
 	cache_put_and_wake(c, tree, b);
 }
 EXPORT_SYMBOL_GPL(dm_bufio_release);

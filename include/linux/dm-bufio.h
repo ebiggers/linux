@@ -84,14 +84,26 @@ void *dm_bufio_new(struct dm_bufio_client *c, sector_t block,
 /*
  * Prefetch the specified blocks to the cache.
  * The function starts to read the blocks and returns without waiting for
- * I/O to finish.
+ * I/O to finish.  If called from a bio submission path (current->bio_list !=
+ * NULL), it operates in a best-effort mode that doesn't wait for I/O, memory,
+ * or the client lock, to avoid deadlocks.  It also doesn't start its own
+ * block-layer plug in this mode (only the caller's plug, if any, applies), so
+ * callers should only prefetch small block counts.  In this mode, the queued
+ * read bios are not dispatched until the caller returns from its bio submission
+ * handler, so the caller must not wait for the client lock before returning.
  */
 void dm_bufio_prefetch(struct dm_bufio_client *c,
 		       sector_t block, unsigned int n_blocks);
 
-void dm_bufio_prefetch_with_ioprio(struct dm_bufio_client *c,
-				sector_t block, unsigned int n_blocks,
-				unsigned short ioprio);
+/*
+ * Like dm_bufio_prefetch(), but with an I/O priority.  Returns false if the
+ * prefetch was cut short in the best-effort mode used in bio submission paths
+ * (e.g. because the client lock was contended), so that the caller can retry
+ * it from a context that can block.  Otherwise returns true.
+ */
+bool dm_bufio_prefetch_with_ioprio(struct dm_bufio_client *c,
+				   sector_t block, unsigned int n_blocks,
+				   unsigned short ioprio);
 
 /*
  * Release a reference obtained with dm_bufio_{read,get,new}. The data
